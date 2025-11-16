@@ -126,6 +126,9 @@ class ChessEngine:
         self.model.float()
         self.model.eval()
         
+        self.position_history = []
+        self.move_history = []  
+        
         print(f"✓ Model loaded on {self.device}")
     
     def board_to_tensor(self, board):
@@ -216,14 +219,155 @@ class ChessEngine:
         
         return move_probs
     
-    def get_best_move(self, board):
-        """Get the best move for the position"""
-        move_probs = self.get_move_probabilities(board)
-        if not move_probs:
-            return None
+    def count_material(self, board):
+        """Count material for position evaluation"""
+        piece_values = {
+            chess.PAWN: 1,
+            chess.KNIGHT: 3,
+            chess.BISHOP: 3,
+            chess.ROOK: 5,
+            chess.QUEEN: 9,
+            chess.KING: 0
+        }
         
-        # Return move with highest probability
+        material = 0
+        for square in range(64):
+            piece = board.piece_at(square)
+            if piece:
+                value = piece_values[piece.piece_type]
+                if piece.color == chess.WHITE:
+                    material += value
+                else:
+                    material -= value
+        
+        # Return from current player's perspective
+        return material if board.turn == chess.WHITE else -material
+    
+    def detect_repetition(self, board):
+        """
+        Check if current position appeared recently
+        Returns: number of times this position appeared in last 8 moves
+        """
+        current_fen = board.fen().split()[0]  # Just position, ignore move counters
+        
+        # Check last 8 positions
+        recent_positions = self.position_history[-8:]
+        repetition_count = sum(1 for pos in recent_positions if pos == current_fen)
+        
+        return repetition_count
+    
+    def hybrid_search(self, board, top_n=4, allowed_moves=None):
+        """
+        Hybrid NN + Search: NN suggests moves, search evaluates them
+        
+        Args:
+            board: Current position
+            top_n: How many top NN moves to evaluate
+            allowed_moves: Dict of {move: prob} to consider (pre-filtered)
+        
+        Returns:
+            Best move after 1-ply search
+        """
+        # Use provided moves or get all moves
+        if allowed_moves is None:
+            allowed_moves = self.get_move_probabilities(board)
+        
+        if not allowed_moves:
+            # Emergency fallback
+            allowed_moves = self.get_move_probabilities(board)
+        
+        # Sort by probability
+        sorted_moves = sorted(allowed_moves.items(), key=lambda x: -x[1])
+        top_moves = sorted_moves[:top_n]
+        
+        best_move = None
+        best_score = -9999
+        
+        
+        # Evaluate each candidate with 1-ply search
+        for move, nn_prob in top_moves:
+            board.push(move)
+            
+            # Check for immediate game over
+            if board.is_game_over():
+                result = board.result()
+                if result == "1-0":
+                    score = 1000 if board.turn == chess.BLACK else -1000
+                elif result == "0-1":
+                    score = 1000 if board.turn == chess.WHITE else -1000
+                else:
+                    score = 0
+            else:
+                # Look ahead - evaluate opponent's best response
+                opp_move_probs = self.get_move_probabilities(board)
+                opp_sorted = sorted(opp_move_probs.items(), key=lambda x: -x[1])
+                
+                # Assume opponent plays their best move (from top 3)
+                worst_material = 9999
+                for opp_move, _ in opp_sorted[:3]:
+                    board.push(opp_move)
+                    material = self.count_material(board)
+                    worst_material = min(worst_material, material)
+                    board.pop()
+                
+                score = worst_material
+            
+            board.pop()
+            
+            # Combine search score + NN confidence (70% search, 30% NN)
+            final_score = 0.7 * score + 0.3 * (10 * nn_prob)
+            
+            if final_score > best_score:
+                best_score = final_score
+                best_move = move
+        
+        # Should always have a move since we filtered beforehand
+        return best_move if best_move else top_moves[0][0]
+    
+    def get_best_move(self, board):
+        """
+        Main move selection with repetition detection
+        
+        Strategy:
+        - Check if move_history[0] == move_history[2] (bot repeating same move)
+        - If repeating: Use search to find move NOT in move_history
+        - Otherwise: Use pure NN (fast)
+        """
+        # Check if bot is repeating its own moves
+        if self.detect_repetition(board)>=2 or (len(self.move_history) >= 3 and self.move_history[-1] == self.move_history[-3]):
+            
+            # Get NN recommendations
+            move_probs = self.get_move_probabilities(board)
+            
+            # Filter out moves that are in our move history
+            allowed_moves = {
+                move: prob for move, prob in move_probs.items() 
+                if move.uci() not in self.move_history
+            }
+            
+            
+            if not allowed_moves:
+                allowed_moves = move_probs
+            
+            return self.hybrid_search(board, top_n=4, allowed_moves=allowed_moves)
+        
+        # Otherwise use pure neural net (fast path)
+        move_probs = self.get_move_probabilities(board)
         return max(move_probs.items(), key=lambda x: x[1])[0]
+    
+    def update_history(self, board, move):
+        """Track position and move history (only bot's own moves)"""
+        position_fen = board.fen().split()[0]
+        self.position_history.append(position_fen)
+        self.move_history.append(move.uci())
+        
+        # Keep only last 20 positions
+        if len(self.position_history) > 20:
+            self.position_history.pop(0)
+        
+        # Keep only last 20 moves
+        if len(self.move_history) > 20:
+            self.move_history.pop(0)
 
 chess_engine = ChessEngine(repo_id="LucasHJ/chess-engine")
 print("Engine ready.")
@@ -238,11 +382,12 @@ def test_func(ctx: GameContext):
         ctx.logProbabilities({})
         raise ValueError("No legal moves available")
     
+    best_move = chess_engine.get_best_move(ctx.board)
+    
+    chess_engine.update_history(ctx.board, best_move)
+    
     move_probs = chess_engine.get_move_probabilities(ctx.board)
-    
     ctx.logProbabilities(move_probs)
-    
-    best_move = max(move_probs.items(), key=lambda x: x[1])[0]
     
     print(f"Selected: {best_move} (prob: {move_probs[best_move]:.3f})")
     
@@ -253,4 +398,5 @@ def test_func(ctx: GameContext):
 def reset_func(ctx: GameContext):
     # This gets called when a new game begins
     # Should do things like clear caches, reset model state, etc.
-    pass
+    chess_engine.position_history = []
+    chess_engine.move_history = []
